@@ -12,6 +12,7 @@ use codex_config::ThreadConfigLoader;
 use codex_core::config::Config;
 use codex_core::resolve_installation_id;
 use codex_login::AuthManager;
+use codex_login::PersonalAccessTokenPolicy;
 #[cfg(debug_assertions)]
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cli::CliConfigOverrides;
@@ -440,6 +441,7 @@ pub struct AppServerRuntimeOptions {
     pub plugin_startup_tasks: PluginStartupTasks,
     pub remote_control_startup_mode: RemoteControlStartupMode,
     pub install_shutdown_signal_handler: bool,
+    pub personal_access_token_policy: PersonalAccessTokenPolicy,
 }
 
 impl Default for AppServerRuntimeOptions {
@@ -449,6 +451,7 @@ impl Default for AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Start,
             remote_control_startup_mode: RemoteControlStartupMode::ResolvePersisted,
             install_shutdown_signal_handler: true,
+            personal_access_token_policy: PersonalAccessTokenPolicy::Allow,
         }
     }
 }
@@ -506,8 +509,12 @@ pub async fn run_main_with_transport_options(
             let discovered_thread_config_loader = configured_thread_config_loader(&config);
             config_manager
                 .replace_thread_config_loader(Arc::clone(&discovered_thread_config_loader));
-            let auth_manager =
-                AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await;
+            let auth_manager = AuthManager::shared_from_config_with_personal_access_token_policy(
+                &config,
+                /*enable_codex_api_key_env*/ false,
+                runtime_options.personal_access_token_policy,
+            )
+            .await;
             config_manager.replace_cloud_config_bundle_loader(
                 auth_manager,
                 config.chatgpt_base_url.clone(),
@@ -748,8 +755,12 @@ pub async fn run_main_with_transport_options(
     }
     drop(unix_socket_startup_lock);
 
-    let auth_manager =
-        AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await;
+    let auth_manager = AuthManager::shared_from_config_with_personal_access_token_policy(
+        &config,
+        /*enable_codex_api_key_env*/ false,
+        runtime_options.personal_access_token_policy,
+    )
+    .await;
 
     let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
         && remote_control_explicitly_requested

@@ -558,6 +558,10 @@ struct AppServerCommand {
     #[arg(long = "analytics-default-enabled")]
     analytics_default_enabled: bool,
 
+    /// Ignore personal access tokens from the environment and stored credentials.
+    #[arg(long = "disable-personal-access-token")]
+    disable_personal_access_token: bool,
+
     #[command(flatten)]
     auth: codex_app_server::AppServerWebsocketAuthArgs,
 }
@@ -1116,6 +1120,7 @@ async fn cli_main(
                 stdio,
                 remote_control,
                 analytics_default_enabled,
+                disable_personal_access_token,
                 auth,
             } = app_server_cli;
             let strict_config = app_server_strict_config || root_strict_config;
@@ -1135,6 +1140,11 @@ async fn cli_main(
                     let auth = auth.try_into_settings()?;
                     let runtime_options = codex_app_server::AppServerRuntimeOptions {
                         code_mode_host_transport: code_mode_host.into(),
+                        personal_access_token_policy: if disable_personal_access_token {
+                            codex_login::PersonalAccessTokenPolicy::Disable
+                        } else {
+                            codex_login::PersonalAccessTokenPolicy::Allow
+                        },
                         remote_control_startup_mode: match (remote_control, remote_control_disabled)
                         {
                             (true, _) => {
@@ -3606,6 +3616,7 @@ mod tests {
     fn app_server_analytics_default_disabled_without_flag() {
         let app_server = app_server_from_args(["codex", "app-server"].as_ref());
         assert!(!app_server.analytics_default_enabled);
+        assert!(!app_server.disable_personal_access_token);
         assert!(!app_server.remote_control);
         assert_eq!(
             app_server.listen,
@@ -3624,6 +3635,14 @@ mod tests {
         let app_server =
             app_server_from_args(["codex", "app-server", "--analytics-default-enabled"].as_ref());
         assert!(app_server.analytics_default_enabled);
+    }
+
+    #[test]
+    fn app_server_personal_access_tokens_can_be_disabled() {
+        let app_server = app_server_from_args(
+            ["codex", "app-server", "--disable-personal-access-token"].as_ref(),
+        );
+        assert!(app_server.disable_personal_access_token);
     }
 
     #[test]

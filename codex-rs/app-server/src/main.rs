@@ -8,6 +8,7 @@ use codex_app_server::run_main_with_transport_options;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
 use codex_config::LoaderOverrides;
+use codex_login::PersonalAccessTokenPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_utils_cli::CliConfigOverrides;
 use std::path::PathBuf;
@@ -51,6 +52,10 @@ struct AppServerArgs {
     #[arg(long = "strict-config", default_value_t = false)]
     strict_config: bool,
 
+    /// Ignore personal access tokens from the environment and stored credentials.
+    #[arg(long = "disable-personal-access-token")]
+    disable_personal_access_token: bool,
+
     /// Hidden debug-only test hook used by integration tests that spawn the
     /// production app-server binary.
     #[cfg(debug_assertions)]
@@ -72,6 +77,7 @@ fn main() -> anyhow::Result<()> {
             session_source,
             auth,
             strict_config,
+            disable_personal_access_token,
             #[cfg(debug_assertions)]
             disable_plugin_startup_tasks_for_tests,
             remote_control,
@@ -87,6 +93,11 @@ fn main() -> anyhow::Result<()> {
         let auth = auth.try_into_settings()?;
         let mut runtime_options = AppServerRuntimeOptions {
             code_mode_host_transport: code_mode_host.into(),
+            personal_access_token_policy: if disable_personal_access_token {
+                PersonalAccessTokenPolicy::Disable
+            } else {
+                PersonalAccessTokenPolicy::Allow
+            },
             ..Default::default()
         };
         #[cfg(debug_assertions)]

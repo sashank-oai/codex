@@ -6,6 +6,23 @@ use toml::Value as TomlValue;
 use url::Url;
 
 #[test]
+fn app_server_personal_access_tokens_are_allowed_by_default() {
+    let args =
+        AppServerArgs::try_parse_from(["codex-app-server"]).expect("parse default app-server args");
+
+    assert!(!args.disable_personal_access_token);
+}
+
+#[test]
+fn app_server_accepts_disabled_personal_access_tokens() {
+    let args =
+        AppServerArgs::try_parse_from(["codex-app-server", "--disable-personal-access-token"])
+            .expect("parse disabled personal access token policy");
+
+    assert!(args.disable_personal_access_token);
+}
+
+#[test]
 fn app_server_accepts_cli_config_overrides() {
     let args = AppServerArgs::try_parse_from([
         "codex-app-server",

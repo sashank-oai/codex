@@ -89,6 +89,16 @@ pub enum AgentIdentityAuthPolicy {
     ChatGptAuth,
 }
 
+/// Controls whether personal access tokens participate in auth resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PersonalAccessTokenPolicy {
+    /// Preserve the normal personal access token authentication precedence.
+    #[default]
+    Allow,
+    /// Ignore personal access tokens without modifying their stored credentials.
+    Disable,
+}
+
 const AGENT_IDENTITY_BOOTSTRAP_FAILURE_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug)]
@@ -1224,6 +1234,32 @@ async fn load_auth(
     agent_identity_authapi_base_url: Option<&str>,
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<Option<CodexAuth>> {
+    load_auth_with_personal_access_token_policy(
+        codex_home,
+        enable_codex_api_key_env,
+        auth_credentials_store_mode,
+        forced_chatgpt_workspace_id,
+        chatgpt_base_url,
+        keyring_backend_kind,
+        agent_identity_authapi_base_url,
+        auth_route_config,
+        PersonalAccessTokenPolicy::Allow,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_auth_with_personal_access_token_policy(
+    codex_home: &Path,
+    enable_codex_api_key_env: bool,
+    auth_credentials_store_mode: AuthCredentialsStoreMode,
+    forced_chatgpt_workspace_id: Option<&[String]>,
+    chatgpt_base_url: Option<&str>,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    agent_identity_authapi_base_url: Option<&str>,
+    auth_route_config: &AuthRouteConfig,
+    personal_access_token_policy: PersonalAccessTokenPolicy,
+) -> std::io::Result<Option<CodexAuth>> {
     // API key via env var takes precedence over any other auth method.
     if enable_codex_api_key_env && let Some(api_key) = read_codex_api_key_from_env() {
         return Ok(Some(CodexAuth::from_api_key(api_key.as_str())));
@@ -1236,7 +1272,10 @@ async fn load_auth(
         AuthCredentialsStoreMode::Ephemeral,
         AuthKeyringBackendKind::default(),
     );
-    if let Some(auth_dot_json) = ephemeral_storage.load()? {
+    if let Some(auth_dot_json) = ephemeral_storage.load()?
+        && (personal_access_token_policy == PersonalAccessTokenPolicy::Allow
+            || auth_dot_json.resolved_mode() != AuthMode::PersonalAccessToken)
+    {
         let auth = CodexAuth::from_auth_dot_json(
             codex_home,
             auth_dot_json,
@@ -1254,23 +1293,25 @@ async fn load_auth(
     }
 
     if let Some(access_token) = read_codex_access_token_from_env() {
-        return match classify_codex_access_token(&access_token) {
+        match classify_codex_access_token(&access_token) {
+            CodexAccessToken::PersonalAccessToken(_)
+                if personal_access_token_policy == PersonalAccessTokenPolicy::Disable => {}
             CodexAccessToken::PersonalAccessToken(access_token) => {
                 let auth = PersonalAccessTokenAuth::load(access_token, auth_route_config).await?;
                 ensure_personal_access_token_workspace_allowed(forced_chatgpt_workspace_id, &auth)?;
-                Ok(Some(CodexAuth::PersonalAccessToken(auth)))
+                return Ok(Some(CodexAuth::PersonalAccessToken(auth)));
             }
             CodexAccessToken::AgentIdentityJwt(jwt) => {
-                CodexAuth::from_agent_identity_jwt_with_authapi_base_url(
+                return CodexAuth::from_agent_identity_jwt_with_authapi_base_url(
                     jwt,
                     chatgpt_base_url,
                     require_agent_identity_authapi_base_url(agent_identity_authapi_base_url)?,
                     auth_route_config,
                 )
+                .await
+                .map(Some);
             }
-            .await
-            .map(Some),
-        };
+        }
     }
 
     // If the caller explicitly requested ephemeral auth, there is no persisted fallback.
@@ -1288,6 +1329,11 @@ async fn load_auth(
         Some(auth) => auth,
         None => return Ok(None),
     };
+    if personal_access_token_policy == PersonalAccessTokenPolicy::Disable
+        && auth_dot_json.resolved_mode() == AuthMode::PersonalAccessToken
+    {
+        return Ok(None);
+    }
 
     let auth = CodexAuth::from_auth_dot_json(
         codex_home,
@@ -1771,6 +1817,7 @@ pub struct AuthManager {
     inner: RwLock<CachedAuth>,
     auth_change_tx: watch::Sender<u64>,
     enable_codex_api_key_env: bool,
+    personal_access_token_policy: PersonalAccessTokenPolicy,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
     forced_chatgpt_workspace_id: RwLock<Option<Vec<String>>>,
@@ -1816,6 +1863,10 @@ impl Debug for AuthManager {
             .field("inner", &self.inner)
             .field("enable_codex_api_key_env", &self.enable_codex_api_key_env)
             .field(
+                "personal_access_token_policy",
+                &self.personal_access_token_policy,
+            )
+            .field(
                 "auth_credentials_store_mode",
                 &self.auth_credentials_store_mode,
             )
@@ -1849,9 +1900,34 @@ impl AuthManager {
         keyring_backend_kind: AuthKeyringBackendKind,
         auth_route_config: AuthRouteConfig,
     ) -> Self {
+        Self::new_with_personal_access_token_policy(
+            codex_home,
+            enable_codex_api_key_env,
+            auth_credentials_store_mode,
+            forced_chatgpt_workspace_id,
+            chatgpt_base_url,
+            keyring_backend_kind,
+            auth_route_config,
+            PersonalAccessTokenPolicy::Allow,
+        )
+        .await
+    }
+
+    /// Creates a manager with an explicit process-scoped personal access token policy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_personal_access_token_policy(
+        codex_home: PathBuf,
+        enable_codex_api_key_env: bool,
+        auth_credentials_store_mode: AuthCredentialsStoreMode,
+        forced_chatgpt_workspace_id: Option<Vec<String>>,
+        chatgpt_base_url: Option<String>,
+        keyring_backend_kind: AuthKeyringBackendKind,
+        auth_route_config: AuthRouteConfig,
+        personal_access_token_policy: PersonalAccessTokenPolicy,
+    ) -> Self {
         let agent_identity_authapi_base_url =
             agent_identity_authapi_base_url(chatgpt_base_url.as_deref()).ok();
-        let managed_auth = load_auth(
+        let managed_auth = load_auth_with_personal_access_token_policy(
             &codex_home,
             enable_codex_api_key_env,
             auth_credentials_store_mode,
@@ -1860,6 +1936,7 @@ impl AuthManager {
             keyring_backend_kind,
             agent_identity_authapi_base_url.as_deref(),
             &auth_route_config,
+            personal_access_token_policy,
         )
         .await
         .ok()
@@ -1873,6 +1950,7 @@ impl AuthManager {
             }),
             auth_change_tx,
             enable_codex_api_key_env,
+            personal_access_token_policy,
             auth_credentials_store_mode,
             keyring_backend_kind,
             forced_chatgpt_workspace_id: RwLock::new(forced_chatgpt_workspace_id),
@@ -1899,6 +1977,7 @@ impl AuthManager {
             inner: RwLock::new(cached),
             auth_change_tx,
             enable_codex_api_key_env: false,
+            personal_access_token_policy: PersonalAccessTokenPolicy::Allow,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
             forced_chatgpt_workspace_id: RwLock::new(None),
@@ -1924,6 +2003,7 @@ impl AuthManager {
             inner: RwLock::new(cached),
             auth_change_tx,
             enable_codex_api_key_env: false,
+            personal_access_token_policy: PersonalAccessTokenPolicy::Allow,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
             forced_chatgpt_workspace_id: RwLock::new(None),
@@ -1953,6 +2033,7 @@ impl AuthManager {
             inner: RwLock::new(cached),
             auth_change_tx,
             enable_codex_api_key_env: false,
+            personal_access_token_policy: PersonalAccessTokenPolicy::Allow,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
             forced_chatgpt_workspace_id: RwLock::new(None),
@@ -1980,6 +2061,7 @@ impl AuthManager {
             }),
             auth_change_tx,
             enable_codex_api_key_env: false,
+            personal_access_token_policy: PersonalAccessTokenPolicy::Allow,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
             forced_chatgpt_workspace_id: RwLock::new(None),
@@ -2210,7 +2292,7 @@ impl AuthManager {
         }
 
         let forced_chatgpt_workspace_id = self.forced_chatgpt_workspace_id();
-        load_auth(
+        load_auth_with_personal_access_token_policy(
             &self.codex_home,
             self.enable_codex_api_key_env,
             self.auth_credentials_store_mode,
@@ -2219,6 +2301,7 @@ impl AuthManager {
             self.keyring_backend_kind,
             self.agent_identity_authapi_base_url.as_deref(),
             &self.auth_route_config,
+            self.personal_access_token_policy,
         )
         .await
         .ok()
@@ -2332,6 +2415,27 @@ impl AuthManager {
             config.auth_route_config(),
         )
         .await
+    }
+
+    /// Creates shared auth using a process-scoped personal access token policy.
+    pub async fn shared_from_config_with_personal_access_token_policy(
+        config: &impl AuthManagerConfig,
+        enable_codex_api_key_env: bool,
+        personal_access_token_policy: PersonalAccessTokenPolicy,
+    ) -> Arc<Self> {
+        Arc::new(
+            Self::new_with_personal_access_token_policy(
+                config.codex_home(),
+                enable_codex_api_key_env,
+                config.cli_auth_credentials_store_mode(),
+                config.forced_chatgpt_workspace_id(),
+                Some(config.chatgpt_base_url()),
+                config.auth_keyring_backend_kind(),
+                config.auth_route_config(),
+                personal_access_token_policy,
+            )
+            .await,
+        )
     }
 
     pub fn unauthorized_recovery(self: &Arc<Self>) -> UnauthorizedRecovery {

@@ -1505,6 +1505,74 @@ async fn load_auth_reads_personal_access_token_from_env() {
 
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn disabled_personal_access_token_policy_ignores_env_tokens_on_reload() {
+    let codex_home = tempdir().unwrap();
+    let _access_token_guard = EnvVarGuard::set(CODEX_ACCESS_TOKEN_ENV_VAR, "at-disabled-env-test");
+
+    let manager = AuthManager::new_with_personal_access_token_policy(
+        codex_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::default(),
+        crate::test_support::transport_default_auth_route_config(),
+        PersonalAccessTokenPolicy::Disable,
+    )
+    .await;
+
+    assert_eq!(manager.auth().await, None);
+    assert!(!manager.reload().await);
+    assert_eq!(manager.auth().await, None);
+    assert!(!get_auth_file(codex_home.path()).exists());
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn disabled_personal_access_token_policy_preserves_stored_tokens() {
+    let _access_token_guard = remove_access_token_env_var();
+
+    for auth_credentials_store_mode in [
+        AuthCredentialsStoreMode::File,
+        AuthCredentialsStoreMode::Ephemeral,
+    ] {
+        let codex_home = tempdir().unwrap();
+        let stored_auth = AuthDotJson {
+            auth_mode: Some(AuthMode::PersonalAccessToken),
+            openai_api_key: None,
+            tokens: None,
+            last_refresh: None,
+            agent_identity: None,
+            personal_access_token: Some("at-disabled-stored-test".to_string()),
+            bedrock_api_key: None,
+        };
+        let storage = create_auth_storage(
+            codex_home.path().to_path_buf(),
+            auth_credentials_store_mode,
+            AuthKeyringBackendKind::default(),
+        );
+        storage.save(&stored_auth).unwrap();
+
+        let manager = AuthManager::new_with_personal_access_token_policy(
+            codex_home.path().to_path_buf(),
+            /*enable_codex_api_key_env*/ false,
+            auth_credentials_store_mode,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            AuthKeyringBackendKind::default(),
+            crate::test_support::transport_default_auth_route_config(),
+            PersonalAccessTokenPolicy::Disable,
+        )
+        .await;
+
+        assert_eq!(manager.auth().await, None);
+        assert!(!manager.reload().await);
+        assert_eq!(storage.load().unwrap(), Some(stored_auth));
+    }
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn auth_manager_rejects_env_personal_access_token_workspace_mismatch() {
     let codex_home = tempdir().unwrap();
     let server = MockServer::start().await;
